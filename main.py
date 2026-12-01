@@ -91,7 +91,7 @@ git commit message or CHANGELOG.md entry, not here.
 -------------------------------------------------------------------------
 PROJECT STATUS
 
-Current version: v26.11.19.01. Companion app to Pico8FavsSorter (same
+Current version: v26.11.30.01. Companion app to Pico8FavsSorter (same
 conventions: raw ctypes SDL2, no external deps, hint bar, controller-first
 navigation). Primary target: Anbernic RG CubeXX-H (720x720, 1GB RAM).
 Confirmed working on real hardware: RG CubeXX-H and RG34XX-SP (720x480).
@@ -194,6 +194,19 @@ one of these almost certainly already does what you need:
     again, re-verify against a synthetic sdl_map matching the real
     RG CubeXX-H format documented earlier in these notes before
     trusting any change, the same way this consolidation was verified.
+    Lookup order: /opt/muos/device/config/board/sdl_map (muOS 2606.0
+    Andromeda), legacy device/current paths, then SDL_GAMECONTROLLERCONFIG.
+    Andromeda's CubeXX-H map is a:b2 b:b3 x:b4 y:b5 L:b6 R:b7 L2:b8 R2:b9
+    back:b10 start:b11; the hardcoded defaults are the OLD pre-Andromeda
+    indices and are only a last resort.
+  _install_exit_diagnostics() + "boot:" breadcrumbs (opening joystick /
+    building App / main loop / frame 1,30,300): faulthandler dumps the
+    Python stack on a native crash, signal hooks log SIGTERM/SIGHUP, and
+    an atexit line marks a clean exit. A crash log that stops after
+    "SDL video driver in use" with no "boot:" lines = died before this.
+  find_books_dir()/_ports_launcher_path(): Andromeda's /mnt/union is a
+    virtual path resolved by the muOS frontend, not a mount -- use it only
+    if it really exists; otherwise create under /mnt/mmc (else /mnt/sdcard).
 
   HINT_SELECT_CONFIRM_BACK / HINT_DOWNLOAD_STANDARD -- the two exact
     hint-bar strings duplicated verbatim across 9 and 8 screens
@@ -2446,6 +2459,38 @@ def _excepthook(exc_type, exc_value, tb):
 
 sys.excepthook = _excepthook
 
+
+def _install_exit_diagnostics():
+    """Silent-death diagnostics (v26.11.30.01). A native crash (SIGSEGV
+    in SDL/mali/audio) or an external kill leaves NO Python traceback, so
+    the crash log used to just stop. faulthandler dumps the Python stack
+    of every thread on SIGSEGV/SIGABRT/SIGBUS/SIGFPE/SIGILL; the signal
+    hooks record who sent SIGTERM/SIGHUP (muOS watchdog, hotkey, etc.)
+    then re-raise the default action so behaviour is unchanged; the
+    atexit line separates a normal exit from a hard kill (no line)."""
+    try:
+        import faulthandler
+        import atexit
+        import signal
+        global _FAULT_FH
+        _FAULT_FH = open(CRASH_LOG, "a")
+        faulthandler.enable(file=_FAULT_FH, all_threads=True)
+
+        def _on_signal(signum, frame):
+            _boot_log(f"boot: received signal {signum} -- exiting\n")
+            signal.signal(signum, signal.SIG_DFL)
+            os.kill(os.getpid(), signum)
+
+        for _name in ("SIGTERM", "SIGHUP"):
+            if hasattr(signal, _name):
+                signal.signal(getattr(signal, _name), _on_signal)
+        atexit.register(lambda: _boot_log("boot: python exit (atexit)\n"))
+    except Exception as e:
+        _boot_log(f"boot: exit diagnostics unavailable: {e}\n")
+
+
+_FAULT_FH = None
+
 # Also catch exceptions raised on background threads (ImageLoader's worker
 # thread etc.) -- threading.excepthook is a SEPARATE hook from sys.excepthook
 # on Python 3.8+, so without this, a thread-level crash would never reach
@@ -2812,7 +2857,13 @@ def find_books_dir():
     for path in candidates:
         if os.path.isdir(path):
             return path
+    # Andromeda made /mnt/union a virtual path resolved by the muOS
+    # frontend, not a real mount, so never create it; use a real SD root.
     fallback = candidates[0]
+    for root, cand in (("/mnt/mmc", candidates[2]), ("/mnt/sdcard", candidates[1])):
+        if os.path.isdir(root):
+            fallback = cand
+            break
     try:
         os.makedirs(fallback, exist_ok=True)
     except OSError:
@@ -4721,29 +4772,41 @@ def _load_sdl_map_by_prefix(value_prefix):
     axis behavior depends on -- verified byte-identical against the
     original two-function logic via a synthetic sdl_map matching the
     real muOS format (see AI notes) before this was applied."""
+    # Andromeda (2606.0) moved the board files from device/current/config
+    # to device/config; older releases keep the legacy paths. The
+    # SDL_GAMECONTROLLERCONFIG env var (set by SETUP_APP from the same
+    # file) is the last resort so a future path move can't silently
+    # shift every button by one.
     paths = [
+        "/opt/muos/device/config/board/sdl_map",
         "/opt/muos/device/current/config/board/sdl_map",
         "/usr/lib/muos/device/current/config/board/sdl_map",
     ]
-    result = {}
+    contents = []
     for p in paths:
         if os.path.exists(p):
             try:
                 with open(p) as f:
-                    content = f.read()
-                for entry in content.split(","):
-                    if ":" in entry:
-                        k, v = entry.split(":", 1)
-                        k = k.strip().lower()
-                        v = v.strip()
-                        if v.startswith(value_prefix):
-                            try:
-                                result[k] = int(v[1:])
-                            except ValueError:
-                                pass
+                    contents.append(f.read())
             except Exception:
                 pass
             break
+    if not contents:
+        env = os.environ.get("SDL_GAMECONTROLLERCONFIG", "").strip()
+        if env:
+            contents.append(env.splitlines()[0])
+    result = {}
+    for content in contents:
+        for entry in content.split(","):
+            if ":" in entry:
+                k, v = entry.split(":", 1)
+                k = k.strip().lower()
+                v = v.strip()
+                if v.startswith(value_prefix):
+                    try:
+                        result[k] = int(v[1:])
+                    except ValueError:
+                        pass
     return result
 
 
@@ -23229,7 +23292,10 @@ def _ports_launcher_path():
     directory tree at the wrong location instead of ever touching the
     real one. CONFIRMED via direct file-manager inspection, not inferred
     by analogy this time."""
-    return "/mnt/union/ROMS/Ports/PicoReader.sh"
+    for root in ("/mnt/union", "/mnt/mmc", "/mnt/sdcard"):
+        if os.path.isdir(root + "/ROMS/Ports"):
+            return root + "/ROMS/Ports/PicoReader.sh"
+    return "/mnt/mmc/ROMS/Ports/PicoReader.sh"  # Andromeda: /mnt/union is virtual
 
 
 def _remove_ports_launcher():
@@ -23514,8 +23580,11 @@ def main():
     if native_media is not None:
         native_media._ffplay_log(f"[diag] SDL video driver in use: {_video_driver_str}\n")
 
+    _install_exit_diagnostics()
+    _boot_log("boot: opening joystick\n")
     if SDL.SDL_NumJoysticks() > 0:
         SDL.SDL_JoystickOpen(0)
+    _boot_log("boot: joystick ok, building App\n")
 
     try:
         app = App(renderer, win)
@@ -23526,6 +23595,7 @@ def main():
         _boot_log("--- END ---\n")
         sys.exit(1)
 
+    _boot_log("boot: App ready, entering main loop\n")
     running = True
 
     class SDL_KeyboardEvent(ctypes.Structure):
@@ -23586,7 +23656,11 @@ def main():
         etype = ctypes.cast(ev_buf, ctypes.POINTER(ctypes.c_uint32))[0]
         return etype, ev_buf
 
+    _boot_frames = 0
     while running:
+        _boot_frames += 1
+        if _boot_frames in (1, 30, 300):
+            _boot_log(f"boot: frame {_boot_frames}\n")
         if app._pending_link_video is not None:
             # v26.07.20.32: a background thread resolved an in-book video
             # link and handed it off here -- see App._pending_link_video's

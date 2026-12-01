@@ -4,6 +4,30 @@ All notable changes to PicoReader are documented here. Entries are
 added at release time, not every development session — for the
 day-to-day build log, see the AI notes at the top of `main.py`.
 
+## v26.11.30.01
+
+### Added
+
+- **Crash log now records silent crashes.** If the app closes with no
+  error message (a crash inside the graphics, sound or controller
+  system, or muOS closing it), the log now shows where it stopped and
+  why. This build also writes progress lines ("boot: ...") during
+  startup so a failure can be pinned to one step.
+
+## v26.11.19.02
+
+### Fixed
+
+- **Works with muOS 2606.0 "Andromeda".** muOS moved its controller
+  map file, so PicoReader fell back to old built-in button numbers and
+  every button was off by one (A acted as B, Start and Select swapped,
+  and so on). PicoReader now reads the new location, and the controller
+  setting muOS passes to apps as a backup.
+- **Books and the Ports shortcut are saved on a real SD card.** muOS no
+  longer has a real `/mnt/union` folder. If PicoReader finds no existing
+  Book Reader folder, it now creates one on the SD card instead of at
+  that path.
+
 ## v26.11.19.01
 
 ### Security
